@@ -6,15 +6,47 @@ const crypto = require('crypto');
 const PORT = process.env.PORT || 8765;
 const FILE = process.env.DATA || __dirname + '/data.json';
 
+// Accounts are kept in Upstash (free) when its two variables are set, otherwise in a local file.
+const REDIS_URL = process.env.UPSTASH_REDIS_REST_URL;
+const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
+const KEY = 'frontline1989';
+async function redis(command) {
+  const res = await fetch(REDIS_URL, { method: 'POST', headers: { Authorization: 'Bearer ' + REDIS_TOKEN },
+    body: JSON.stringify(command), signal: AbortSignal.timeout(10000) });
+  if (!res.ok) throw new Error('database error ' + res.status);
+  return (await res.json()).result;
+}
+
 let db = {};
-if (fs.existsSync(FILE)) db = JSON.parse(fs.readFileSync(FILE));
 let dirty = false;
-setInterval(() => {
-  if (!dirty) return;
+let saving = false;
+async function load() {
+  if (REDIS_URL) db = JSON.parse((await redis(['GET', KEY])) || '{}');
+  else if (fs.existsSync(FILE)) db = JSON.parse(fs.readFileSync(FILE));
+}
+async function save() {
+  if (!dirty || saving) return;
   dirty = false;
-  fs.writeFileSync(FILE + '.tmp', JSON.stringify(db));
-  fs.renameSync(FILE + '.tmp', FILE);
-}, 2000);
+  saving = true;
+  try {
+    if (REDIS_URL) await redis(['SET', KEY, JSON.stringify(db)]);
+    else {
+      fs.writeFileSync(FILE + '.tmp', JSON.stringify(db));
+      fs.renameSync(FILE + '.tmp', FILE);
+    }
+  } catch (e) {
+    dirty = true; // try again on the next round
+    console.error(e.message);
+  }
+  saving = false;
+}
+setInterval(save, 5000);
+// the host stops the server on every restart: write the last changes first
+process.on('SIGTERM', async () => {
+  while (saving) await new Promise(r => setTimeout(r, 100));
+  await save();
+  process.exit(0);
+});
 
 const online = new Map(); // id -> socket
 const rooms = new Map();  // code -> {host, guest, map, hostSide, army, playing, auto, ranked}
@@ -30,7 +62,23 @@ function newId() {
   do { id = Array.from({ length: 6 }, () => a[crypto.randomInt(a.length)]).join(''); } while (db[id]);
   return id;
 }
-const person = id => ({ id, name: db[id].name, online: online.has(id) });
+const AVATARS = ['tank', 'abrams', 'sf_us', 'sf_ru', 'apache', 'f16', 'photo'];
+const num = v => Math.max(0, Math.min(99999, Math.floor(Number(v)) || 0));
+function setCard(u, m) {
+  u.name = clean(m.name);
+  u.avatar = AVATARS.includes(m.avatar) ? m.avatar : 'tank';
+  u.level = num(m.level) || 1;
+  u.wins = u.wins || 0; // ranked record, kept by the server
+  u.matches = num(m.wins) + num(m.losses);
+  u.won = num(m.wins);
+  u.pic = typeof m.pic === 'string' && m.pic.length <= 6000 && /^[A-Za-z0-9+/=]*$/.test(m.pic) ? m.pic : '';
+  dirty = true;
+}
+const person = id => {
+  const u = db[id];
+  return { id, name: u.name, online: online.has(id), avatar: u.avatar || 'tank', level: u.level || 1,
+    matches: u.matches || 0, won: u.won || 0, rp: u.rp || 0, pic: u.pic || '' };
+};
 
 function friends(id) {
   const u = db[id];
@@ -113,6 +161,11 @@ function leave(ws) {
 }
 
 const handlers = {
+  card(ws, m) {
+    setCard(db[ws.id], m);
+    tellFriends(ws.id);
+    if (ws.room) roomState(ws.room);
+  },
   friend_add(ws, m) {
     const id = String(m.id || '').toUpperCase().trim();
     if (!db[id] || id === ws.id) return err(ws, 'لا يوجد لاعب بهذا المعرّف');
@@ -265,8 +318,7 @@ wss.on('connection', ws => {
           id = newId();
           db[id] = { token: crypto.randomBytes(16).toString('hex'), name: '', friends: [], requests: [] };
         }
-        db[id].name = clean(m.name);
-        dirty = true;
+        setCard(db[id], m);
         const old = online.get(id);
         if (old) { leave(old); old.id = null; old.close(); }
         ws.id = id;
@@ -290,4 +342,6 @@ setInterval(() => wss.clients.forEach(ws => {
   ws.alive = false;
   ws.ping();
 }), 15000);
-server.listen(PORT, () => console.log('Frontline1989 server on port ' + PORT));
+load().then(() => {
+  server.listen(PORT, () => console.log('Frontline1989 server on port ' + PORT + (REDIS_URL ? ' (Upstash)' : ' (local file)')));
+}).catch(e => { console.error('Cannot read the database:', e.message); process.exit(1); });
