@@ -53,6 +53,8 @@ const rooms = new Map();  // code -> {host, guest, map, hostSide, army, playing,
 const queues = [[], []];  // [casual, ranked]
 // a ranked match abandoned sooner than this counts for nobody (failed loading)
 const MIN_RANKED_MS = Number(process.env.MIN_RANKED_MS ?? 30000);
+// clients older than this cannot connect
+const MIN_PROTO = Number(process.env.MIN_PROTO ?? 2);
 const send = (ws, m) => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
 const err = (ws, text) => send(ws, { t: 'error', text });
 const clean = s => String(s || '').replace(/[\u0000-\u001f]/g, '').slice(0, 18) || 'لاعب';
@@ -74,6 +76,65 @@ function setCard(u, m) {
   u.pic = typeof m.pic === 'string' && m.pic.length <= 6000 && /^[A-Za-z0-9+/=]*$/.test(m.pic) ? m.pic : '';
   dirty = true;
 }
+// ---------- economy: owned by the server ----------
+const isId = s => typeof s === 'string' && /^@?[a-z0-9_]{1,20}$/.test(s);
+function cleanEco(e) {
+  const progress = {};
+  for (const [k, v] of Object.entries(e?.progress || {}).slice(0, 60)) if (isId(k)) progress[k] = Math.min(100, num(v));
+  return { br: num(e?.br), progress, unlocked: (Array.isArray(e?.unlocked) ? e.unlocked : []).filter(isId).slice(0, 60),
+    target: isId(e?.target) ? e.target : '' };
+}
+const sendEco = id => online.has(id) && db[id]?.eco && send(online.get(id), { t: 'eco', ...db[id].eco });
+function reward(u, won, killed, tanks) {
+  const e = (u.eco ||= cleanEco());
+  const k = Math.min(150, num(killed));
+  e.br += (won ? 100 : 40) + k * 10 + Math.min(k, 40, num(tanks)) * 15;
+  const id = e.target;
+  if (id && !e.unlocked.includes(id)) {
+    e.progress[id] = Math.min(100, (e.progress[id] || 0) + (won ? 10 : 4));
+    if (e.progress[id] >= 100) { e.unlocked.push(id); e.target = ''; }
+  }
+}
+// a ranked army may only hold tree units that this account has unlocked
+const locked = (u, army) => Object.keys(army || {}).some(k => k.includes(':') && !(u.eco?.unlocked || []).includes(k.split(':')[1]));
+// the same two players can trade ranked points this many times a day
+const PAIR_LIMIT = Number(process.env.PAIR_LIMIT ?? 10);
+const pairs = new Map();
+
+// ---------- email accounts ----------
+const hash = (password, salt) => new Promise((ok, no) => crypto.scrypt(password, salt, 32, (e, k) => (e ? no(e) : ok(k))));
+const validMail = m => typeof m.email === 'string' && m.email.length <= 72 && /^\S+@\S+\.\S+$/.test(m.email)
+  && typeof m.password === 'string' && m.password.length >= 8 && m.password.length <= 72;
+const byMail = email => Object.keys(db).find(id => db[id].email === email);
+const fails = new Map(); // email or address -> {n, until}
+const blocked = key => (fails.get(key)?.until > Date.now() && fails.get(key).n >= 8);
+function failed(key) {
+  const f = fails.get(key)?.until > Date.now() ? fails.get(key) : { n: 0, until: Date.now() + 600000 };
+  f.n++;
+  fails.set(key, f);
+}
+async function login(ws, m) {
+  const email = String(m.email || '').toLowerCase();
+  const no = text => send(ws, { t: 'auth_error', text });
+  if (blocked(email) || blocked(ws.ip)) return no('محاولات كثيرة، انتظر 10 دقائق');
+  const id = validMail(m) && byMail(email);
+  const ok = id && crypto.timingSafeEqual(await hash(m.password, db[id].salt), Buffer.from(db[id].pass, 'hex'));
+  if (!ok) { failed(email); failed(ws.ip); return no('البريد أو كلمة السر غير صحيحة'); }
+  if (!ws.id && ws.readyState === 1) enter(ws, id);
+}
+function enter(ws, id) {
+  const old = online.get(id);
+  if (old) { leave(old); old.id = null; old.close(); }
+  ws.id = id;
+  online.set(id, ws);
+  const u = db[id];
+  send(ws, { t: 'welcome', id, token: u.token, srv: 2, email: u.email || '', name: u.name, avatar: u.avatar });
+  friends(id);
+  profile(id);
+  sendEco(id);
+  tellFriends(id);
+}
+
 const person = id => {
   const u = db[id];
   return { id, name: u.name, online: online.has(id), avatar: u.avatar || 'tank', level: u.level || 1,
@@ -104,9 +165,12 @@ function profile(id) {
   send(online.get(id), { t: 'profile', rp: u.rp || 0, wins: u.wins || 0, losses: u.losses || 0, recent: u.recent || [] });
 }
 // the ranked result is applied once per match
-function settle(r, winner) {
+function settle(r, winner, stats) {
   if (!r.ranked || r.settled) return;
   r.settled = true;
+  const pair = [r.host, r.guest].sort().join() + new Date().toISOString().slice(0, 10);
+  pairs.set(pair, (pairs.get(pair) || 0) + 1);
+  if (pairs.get(pair) > PAIR_LIMIT) return;
   for (const id of [r.host, r.guest]) {
     const u = db[id], won = id === winner, before = u.rp || 0;
     u.rp = Math.max(0, before + (won ? 25 : -20));
@@ -114,6 +178,9 @@ function settle(r, winner) {
     u.losses = (u.losses || 0) + (won ? 0 : 1);
     u.recent = [{ won, name: db[id === r.host ? r.guest : r.host].name, rp: u.rp - before }, ...(u.recent || [])].slice(0, 3);
     profile(id);
+    const side = id === r.host ? r.hostSide : 1 - r.hostSide;
+    reward(u, won, stats?.killed?.[side], stats?.tanks?.[side]);
+    setTimeout(sendEco, 3000, id); // after the phone has shown its own result screen
   }
   dirty = true;
 }
@@ -249,6 +316,7 @@ const handlers = {
     const armies = Array.isArray(m.armies) ? [obj(m.armies[0]), obj(m.armies[1])] : [null, null];
     const side = m.side ? 1 : 0, ranked = !!m.ranked;
     if (!armies[side]) return err(ws, 'راجع تشكيلتك أولاً');
+    if (ranked && armies.some(a => locked(db[ws.id], a))) return err(ws, 'في تشكيلتك وحدة غير مفتوحة');
     const me = { ws, side, armies, map: m.map ? 1 : 0 };
     const q = queues[+ranked];
     for (let i = 0; i < q.length; i++) {
@@ -272,7 +340,9 @@ const handlers = {
   over(ws, m) {
     const r = rooms.get(ws.room);
     if (!r || r.host !== ws.id || !r.playing) return;
-    if (m.winner === 0 || m.winner === 1) settle(r, m.winner === r.hostSide ? r.host : r.guest);
+    // a result reported seconds after the start counts for nobody
+    if ((m.winner === 0 || m.winner === 1) && Date.now() - r.started >= MIN_RANKED_MS)
+      settle(r, m.winner === r.hostSide ? r.host : r.guest, m);
     if (r.auto) {
       rooms.delete(ws.room);
       const g = online.get(r.guest);
@@ -282,6 +352,23 @@ const handlers = {
     }
     r.playing = false; r.army = null;
     roomState(ws.room);
+  },
+  target(ws, m) {
+    const e = (db[ws.id].eco ||= cleanEco());
+    if (isId(m.id) && !e.unlocked.includes(m.id)) { e.target = m.id; dirty = true; }
+  },
+  register(ws, m) {
+    const u = db[ws.id], email = String(m.email || '').toLowerCase();
+    const no = text => send(ws, { t: 'error', text });
+    if (!validMail(m)) return no('بريد أو كلمة سر غير صالحة');
+    if (u.email) return no('هذا الحساب مربوط ببريد بالفعل');
+    const salt = crypto.randomBytes(16).toString('hex');
+    hash(m.password, salt).then(key => {
+      if (byMail(email)) return no('البريد مستخدم');
+      Object.assign(u, { email, salt, pass: key.toString('hex') });
+      dirty = true;
+      send(ws, { t: 'account', email });
+    }).catch(console.error);
   },
   invite(ws, m) {
     if (!ws.room || !db[ws.id].friends.includes(m.id)) return;
@@ -294,7 +381,9 @@ const handlers = {
 // plain HTTP answer for the host's health check; WebSocket uses the same port
 const server = http.createServer((req, res) => res.end('Frontline1989 OK'));
 const wss = new WebSocketServer({ server, maxPayload: 512 * 1024 });
-wss.on('connection', ws => {
+wss.on('connection', (ws, req) => {
+  ws.ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',').pop().trim();
+  let count = 0, since = Date.now();
   ws.alive = true;
   ws.on('pong', () => (ws.alive = true));
   ws.on('error', () => {});
@@ -307,26 +396,31 @@ wss.on('connection', ws => {
       if (o && o.bufferedAmount < 1 << 20) o.send(data);
       return;
     }
+    if (Date.now() - since > 1000) { since = Date.now(); count = 0; }
+    if (++count > 30) return; // flood of commands
     let m;
     try { m = JSON.parse(data); } catch { return; }
     if (!m || typeof m.t !== 'string') return;
     try {
-      if (m.t === 'hello') {
+      if ((m.t === 'hello' || m.t === 'login') && !(m.proto >= MIN_PROTO)) {
+        send(ws, { t: 'error', upgrade: true, text: 'حدّث اللعبة للعب أونلاين' });
+        return ws.close();
+      }
+      if (m.t === 'login') {
+        if (!ws.id) login(ws, m).catch(console.error);
+      } else if (m.t === 'hello') {
         if (ws.id) return;
-        let id = m.id;
-        if (!db[id] || db[id].token !== m.token) {
+        let id = String(m.id || '');
+        // own keys only: "__proto__" and friends are not accounts
+        const known = Object.hasOwn(db, id) && typeof m.token === 'string' && db[id].token === m.token;
+        if (!known) {
           id = newId();
-          db[id] = { token: crypto.randomBytes(16).toString('hex'), name: '', friends: [], requests: [] };
+          db[id] = { token: crypto.randomBytes(16).toString('hex'), name: '', friends: [], requests: [], eco: cleanEco() };
         }
         setCard(db[id], m);
-        const old = online.get(id);
-        if (old) { leave(old); old.id = null; old.close(); }
-        ws.id = id;
-        online.set(id, ws);
-        send(ws, { t: 'welcome', id, token: db[id].token });
-        friends(id);
-        profile(id);
-        tellFriends(id);
+        // accounts from before the update bring their progress over once
+        db[id].eco ||= cleanEco(m.eco);
+        enter(ws, id);
       } else if (ws.id && Object.hasOwn(handlers, m.t)) handlers[m.t](ws, m);
     } catch (e) { console.error(e); }
   });
